@@ -78,7 +78,7 @@ Every method opens the **Review & Confirm Receipt** screen:
 2. Downloads each **full-resolution coupon-book scan once** and runs local upscaled green-channel Tesseract OCR (cached permanently in SQLite `coupon_pages` so each book is only scanned once).
 3. Uses spatial bounding-box parsing to extract both:
    - **Exact item-number deals** (`Item 1692255` → `SAVE $4`).
-   - **Multi-size / variable-item deals** where Costco prints *"Item numbers vary."* (e.g., **Huggies® Plus Diapers — `SAVE $10*`**), matched automatically by brand keyword against your receipt items and clearly marked **`Auto-matched by name — verify scan`** with a direct **View Coupon Scan ↗** link.
+   - **Name matches** can occur when the scanner misses an item number or Costco prints *"Item numbers vary."* (e.g., **Huggies® Plus Diapers — `SAVE $10*`**). If the coupon title contains a 6- or 7-digit number, your receipt must match one of those numbers and share a keyword. Otherwise, the app skips common promotional and category words and looks for the first remaining word on the receipt. Short names like Lee also require a shared keyword like “jogger.” Generic words like “Greek yogurt” alone cannot trigger a match. Abbreviations and scan errors can still cause missed or incorrect matches. Check the brand, size, and quantity before claiming savings. These suggestions are marked **`Auto-matched by name — verify scan`** with a direct **View Coupon Scan ↗** link.
 
 Manual entry and **Bulk Import (Text or CSV)** remain available as optional backups for local `.97` in-store sightings or custom promos:
 - **Search & Filter Deals:** Use the search bar and source chips (`All`, `Coupon Book`, `Hot Buys`, `Manual`, `Online`) on `/deals` to filter quickly across 100+ tracked offers.

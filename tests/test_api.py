@@ -138,3 +138,91 @@ def test_raw_file_retention_cleanup(tmp_path: Path):
         assert not f.exists()
         row = conn.execute("SELECT stored_filename FROM receipts").fetchone()
         assert row["stored_filename"] == ""
+
+
+def test_coupon_name_matching_rejects_generic_words_and_conflicting_numbers(tmp_path: Path):
+    """A missed SKU, generic overlap or stale suggestion must not inflate savings."""
+    from app.repositories import upsert_keyword_observation
+    from app.services.coupon_ocr import extract_brand_keywords
+
+    client, cfg = _client(tmp_path)
+    with client:
+        today = cfg.today().isoformat()
+        with get_conn(cfg.db_path) as conn:
+            for title, discount in [
+                ("Chobani 20g Protein Lowfat Greek Yogurt Variety pack, 16/6.7 1920008 oz", 6),
+                ("Pampers Swaddlers Diapers", 8),
+                ("Huggies® Plus Diapers", 10),
+            ]:
+                upsert_keyword_observation(
+                    conn, item_name=title, keywords=extract_brand_keywords(title),
+                    discount_amount=discount, promo_start=today, promo_end=None,
+                    source="coupon_book", source_url="", notes="", now_iso=cfg.now_iso(),
+                )
+        response = client.post("/api/receipts", json={
+            "purchase_date": today,
+            "items": [
+                {"item_number": number, "clean_name": name, "unit_price_paid": 20}
+                for number, name in [
+                    ("1048072", "GREEK YOGURT"), ("1234567", "Chobani Greek Yogurt"),
+                    ("1920008", "Chobani Greek Yogurt"), ("1648210", "HUGGIES DIAPERS"),
+                    ("7654321", "OTHER DIAPERS"),
+                ]
+            ],
+        })
+        assert response.status_code == 200
+        def matches():
+            return {(row["item_number"], row["total_savings"])
+                    for row in client.get("/api/adjustments").json()["items"]}
+
+        assert matches() == {("1920008", 6), ("1648210", 10)}
+        with get_conn(cfg.db_path) as conn:
+            conn.execute("""UPDATE adjustments SET receipt_item_id =
+                (SELECT id FROM receipt_items WHERE item_number = '1048072')
+                WHERE total_savings = 6""")
+        assert client.get("/").status_code == 200
+        assert matches() == {("1920008", 6), ("1648210", 10)}
+        assert client.get("/api/summary").json()["eligible_total"] == 16
+
+
+def test_coupon_titles_with_short_brands_and_promotional_prefixes(tmp_path: Path):
+    """Check cached OCR titles, including brand words absent from stored keywords."""
+    from app.repositories import upsert_keyword_observation
+    from app.services.coupon_ocr import extract_brand_keywords
+
+    client, cfg = _client(tmp_path)
+    with client:
+        today = cfg.today().isoformat()
+        titles = [
+            "Tide® Laundry Detergent PODS Meadow, Spring 156 ct",
+            "Light Downy MORE BEADS Laundry Scent Downy Booster Beads",
+            "Lee Youth | Jogger 2 pk",
+            "ON ANY SET OF 4 Cost Bridgestone Tires",
+            "Greek Yogurt",
+            "Greek Yogurt Chobani",
+        ]
+        with get_conn(cfg.db_path) as conn:
+            for discount, title in enumerate(titles, 1):
+                upsert_keyword_observation(
+                    conn, item_name=title, keywords=extract_brand_keywords(title),
+                    discount_amount=discount, promo_start=today, promo_end=None,
+                    source="coupon_book", source_url="", notes="", now_iso=cfg.now_iso(),
+                )
+        names = [
+            "TIDE LAUNDRY DETERGENT", "DOWNY SCENT BEADS", "LEE JOGGER",
+            "BRIDGESTONE TIRES", "GREEK YOGURT", "KS GREEK YOGURT",
+            "KS LAUNDRY DETERGENT", "FLEECE JOGGER", "MICHELIN TIRES",
+            "CHOBANI GREEK YOGURT", "LEE SHIRT",
+        ]
+        response = client.post("/api/receipts", json={
+            "purchase_date": today,
+            "items": [
+                {"item_number": str(i), "clean_name": name, "unit_price_paid": 25}
+                for i, name in enumerate(names, 1000000)
+            ],
+        })
+        assert response.status_code == 200
+        rows = client.get("/api/adjustments?status=eligible,expired").json()["items"]
+        assert {(row["clean_name"], row["deal_item_name"]) for row in rows} == {
+            (names[i], titles[i]) for i in range(4)
+        } | {(names[9], titles[5])}

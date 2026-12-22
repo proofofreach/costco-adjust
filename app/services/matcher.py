@@ -1,4 +1,4 @@
-"""Exact item-number matching engine for 30-day price adjustments."""
+"""Receipt and promotion matching engine for 30-day price adjustments."""
 
 from __future__ import annotations
 
@@ -19,21 +19,41 @@ def _round_cents(val: Decimal) -> float:
     return float(val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
+# Keep category words available to corroborate short names, but never let
+# them identify a product on their own. Apply this to cached titles too.
+_NON_IDENTIFYING_WORDS = STOPWORDS | {
+    "any", "set", "cost", "off", "per", "buy", "get", "the", "and", "for",
+    "greek", "yogurt", "lowfat", "nonfat", "diapers", "laundry", "detergent",
+    "pods", "beads", "scent", "booster", "jogger", "tires",
+}
+
+
 def _receipt_brand_tokens(item: sqlite3.Row | dict[str, Any]) -> set[str]:
     blob = f"{item['clean_name'] or ''} {item['raw_description'] or ''}".lower()
-    raw_tokens = re.findall(r"[a-z]{5,}", blob)
+    raw_tokens = re.findall(r"\b[a-z]{3,}\b", blob)
     return {t for t in raw_tokens if t not in STOPWORDS}
 
 
-def _keyword_matches(item_tokens: set[str], obs: sqlite3.Row | dict[str, Any]) -> bool:
-    if not item_tokens:
+def _keyword_matches(item_number: str, item_tokens: set[str], obs: sqlite3.Row) -> bool:
+    title = obs["item_name"] or ""
+    keywords = set((obs["match_keywords"] or "").lower().split(","))
+    if not item_tokens.intersection(keywords):
         return False
-    obs_kws = {k.strip().lower() for k in (obs["match_keywords"] or "").split(",") if len(k.strip()) >= 5}
-    if not obs_kws:
-        return False
-    # Match when a distinctive brand/product keyword overlaps directly
-    overlap = item_tokens & obs_kws
-    return bool(overlap)
+
+    # OCR can leave a SKU inside the title without its "Item" label. Use it
+    # as a constraint, never as proof of an exact match.
+    numbers = re.findall(r"\b\d{6,7}\b", title)
+    if numbers:
+        return item_number in numbers
+
+    # Stored keywords are sorted and omit short brands. Read the original
+    # title in order, skipping generic words and promotional lead-ins.
+    for word in re.findall(r"\b[a-z]{3,}\b", title.lower()):
+        if word in _NON_IDENTIFYING_WORDS:
+            continue
+        # A short word (e.g. Lee) must also have the keyword overlap above.
+        return word in item_tokens and (len(word) < 5 or word in keywords)
+    return False
 
 
 def compute_savings(
@@ -109,6 +129,14 @@ def recompute_adjustments(
     updated = 0
     expired_count = 0
 
+    # Retire old suggestions when a stricter rule or better match replaces them.
+    stale = {
+        (row["receipt_item_id"], row["observation_id"]): row["id"]
+        for row in conn.execute(
+            """SELECT id, receipt_item_id, observation_id FROM adjustments
+               WHERE match_type = 'keyword' AND status IN ('eligible', 'upcoming')"""
+        )
+    }
     for item in items:
         purchase_dt = date.fromisoformat(item["purchase_date"])
         expires_dt = date.fromisoformat(item["expires_on"])
@@ -127,7 +155,7 @@ def recompute_adjustments(
         if not candidates and keyword_obs:
             item_tokens = _receipt_brand_tokens(item)
             for kobs in keyword_obs:
-                if _keyword_matches(item_tokens, kobs):
+                if _keyword_matches(item["item_number"], item_tokens, kobs):
                     candidates.append((kobs, "keyword"))
 
         for obs, match_type in candidates:
@@ -171,6 +199,7 @@ def recompute_adjustments(
             else:
                 target_status = "eligible"
 
+            stale.pop((item["id"], obs["id"]), None)
             if existing is None:
                 if target_status == "expired":
                     continue  # don't clutter newly added items with long-dead promos
@@ -210,6 +239,8 @@ def recompute_adjustments(
                     (savings_unit, total_savings, est_sale, target_status, match_type, now_iso, existing["id"]),
                 )
                 updated += 1
+
+    conn.executemany("DELETE FROM adjustments WHERE id = ?", ((i,) for i in stale.values()))
 
     # Also expire any adjustment whose receipt item passed expires_on even if observation disappeared
     cur = conn.execute(
